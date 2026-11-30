@@ -72,6 +72,25 @@ def strip_html(s):
     return re.sub(r"\s+", " ", s).strip()
 
 
+def truncate_at_sentence(text, limit=600):
+    """Truncate to at most `limit` chars, ending at a sentence boundary.
+
+    Prefer the last sentence end (. ! ?) inside the first `limit` chars.
+    Fall back to the last space (if the result stays >400 chars).
+    Hard-cut at `limit` only as a last resort.
+    """
+    if len(text) < limit:
+        return text
+    head = text[:limit]
+    ends = [m.end() for m in re.finditer(r"[.!?](?=\s|$)", head)]
+    if ends:
+        return head[:ends[-1]].rstrip()
+    sp = head.rfind(" ")
+    if sp > 400:
+        return head[:sp].rstrip()
+    return head.rstrip()
+
+
 def is_video(title, desc, link):
     blob = f"{title} {desc} {link}".lower()
     return any(h in blob for h in VIDEO_HINTS)
@@ -168,7 +187,7 @@ def parse_feed(xml_bytes, src_en, src_zh):
         out.append({
             "id": hashlib.md5(link.encode()).hexdigest()[:12],
             "source_en": src_en, "source_zh": src_zh,
-            "title_en": title, "summary_en": desc[:600],
+            "title_en": title, "summary_en": truncate_at_sentence(desc),
             "url": link, "image": img,
             "published": (pub or datetime.now(timezone.utc)).isoformat(),
         })
@@ -188,11 +207,114 @@ def save_cache(c):
     json.dump(c, open(CACHE_FILE, "w", encoding="utf-8"), ensure_ascii=False)
 
 
-def translate_batch(texts):
-    """Google 非官方接口批量翻译 en->zh-CN，带缓存"""
+# ---------- Hy-MT3 本地翻译（6ix9ine llama-server） ----------
+# 试跑结论（2026-11-29，59 条，见 hymt3_trial_report_2026-11-29.md）：可用，但不能裸接。
+# 接入方式：Hy-MT3 → Google → 英文原文。默认只用 Google（07:19 抓取保持快速）；
+# 补译脚本用 backends=("hymt3", "google")。
+HYMT3_MODEL = "Hy-MT3-1.8B"
+HYMT3_PROMPT = "将以下文本翻译成中文,注意只需要输出翻译后的结果,不要额外解释:\n\n{text}"
+HYMT3_TIMEOUT = 180
+
+# 已知人名/机构名正确译法（试跑发现 Hy-MT3 译错的）。英文名 -> {"zh": 正确中文, "wrong": [已知的错误译法]}
+NAME_DICT = {
+    "Puma Shen": {"zh": "沈伯洋", "wrong": ["普玛·申", "普马·申", "普玛", "普马"]},
+    "Rui Takahashi": {"zh": "高桥蓝", "wrong": ["高桥瑞"]},
+    "China Renaissance": {"zh": "华兴资本", "wrong": ["中国复兴"]},
+    "Bangkok": {"zh": "曼谷", "wrong": ["巴吞巴机场", "巴吞巴"]},
+}
+
+# 英文原文末尾的套话（翻之前去掉；Google 也受益）。只去结尾的。
+BOILERPLATE_EN = [
+    r"\s*Continue reading\.+\s*$",
+    r"\s*Continue reading\s*$",
+    r"\s*Read more\.+\s*$",
+    r"\s*Read more\s*$",
+]
+# 中文输出末尾的套话残留（翻之后再清一道）
+BOILERPLATE_ZH = [
+    r"\s*继续阅读\.+\s*$",
+    r"\s*继续阅读\s*$",
+    r"\s*阅读更多\.+\s*$",
+    r"\s*阅读更多\s*$",
+]
+
+
+def strip_boilerplate_en(text):
+    s = text or ""
+    for pat in BOILERPLATE_EN:
+        s = re.sub(pat, "", s, flags=re.I)
+    return s.strip()
+
+
+def strip_boilerplate_zh(text):
+    s = text or ""
+    for pat in BOILERPLATE_ZH:
+        s = re.sub(pat, "", s)
+    return s.strip()
+
+
+def apply_name_corrections(source_en, zh_out):
+    """把输出里已知的人名/机构名错误译法换成正确译法（只在原文含该英文名时动手）。"""
+    out = zh_out
+    for en_name, info in NAME_DICT.items():
+        if en_name in (source_en or ""):
+            for wrong in sorted(info["wrong"], key=len, reverse=True):
+                if wrong and wrong in out:
+                    out = out.replace(wrong, info["zh"])
+    return out
+
+
+def hymt3_qa(source_en, zh_out):
+    """质检 Hy-MT3 输出。返回 (ok, reason)；ok=False 表示回退到 Google。
+    残留英文单词只记日志、不回退：Google 目前被封，回退等于直接变英文原文，
+    不如留着带一个英文词的中文译文。"""
+    if not zh_out or not zh_out.strip():
+        return False, "empty"
+    s = zh_out.strip()
+    if s.endswith(("…", "...")):
+        return False, "truncated"
+    en_words = len((source_en or "").split())
+    if en_words and len(s) < 0.8 * en_words:
+        return False, "too_short"
+    if "继续阅读" in s or "阅读更多" in s:
+        return False, "boilerplate"
+    for en_name, info in NAME_DICT.items():
+        if en_name in (source_en or "") and info["zh"] not in s:
+            return False, "name_missing:" + en_name
+    return True, ""
+
+
+def hymt3_translate_one(text, base_url, timeout=HYMT3_TIMEOUT):
+    """调一次 llama-server 的 /v1/chat/completions。成功返回中文 str，失败返回 None。"""
+    payload = {
+        "model": HYMT3_MODEL,
+        "messages": [{"role": "user", "content": HYMT3_PROMPT.format(text=text)}],
+        "temperature": 0.7, "top_p": 0.6, "top_k": 20,
+        "repeat_penalty": 1.05, "max_tokens": 1024, "stream": False,
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(base_url.rstrip("/") + "/v1/chat/completions",
+                                 data=data, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.load(resp)
+        content = body["choices"][0]["message"]["content"]
+        return (content or "").strip() or None
+    except Exception as e:
+        print(f"  [hymt3 fail] {e}", flush=True)
+        return None
+
+
+def translate_batch(texts, backends=("google",), hymt3_url=None):
+    """批量翻译 en->zh-CN，带缓存。backends 按优先级，如 ("hymt3", "google")。
+    顺序：Hy-MT3（带人名纠正+质检，不合格回退）→ Google → 英文原文。
+    默认只用 Google（07:19 抓取保持快速）；补译脚本用 ("hymt3", "google")。
+    hymt3_url 为 None 时 Hy-MT3 不可用，直接走 Google。"""
     cache = load_cache()
+    # 先去套话，再查缓存（缓存键用去套话后的文本）
+    clean = [strip_boilerplate_en(t) for t in texts]
     results, todo, todo_idx = {}, [], []
-    for i, t in enumerate(texts):
+    for i, t in enumerate(clean):
         if not t.strip():
             results[i] = ""
             continue
@@ -202,9 +324,39 @@ def translate_batch(texts):
         else:
             todo.append(t)
             todo_idx.append((i, key))
-    # 分批请求，每批最多 8 条
-    for b in range(0, len(todo), 8):
-        chunk = todo[b:b + 8]
+    # Hy-MT3 先跑一遍（逐条；连续失败两次则认为后端不可用，剩余直接走 Google）
+    google_todo, google_idx = [], []
+    if "hymt3" in backends and hymt3_url and todo:
+        fails = 0
+        for (i, key), t in zip(todo_idx, todo):
+            if fails >= 2:
+                google_todo.append(t)
+                google_idx.append((i, key))
+                continue
+            raw = hymt3_translate_one(t, hymt3_url)
+            if raw is None:
+                fails += 1
+                if fails >= 2:
+                    print("  [hymt3] 后端连续失败，剩余走 Google", flush=True)
+                google_todo.append(t)
+                google_idx.append((i, key))
+                continue
+            fails = 0
+            out = strip_boilerplate_zh(raw)
+            out = apply_name_corrections(t, out)
+            ok, reason = hymt3_qa(t, out)
+            if not ok:
+                print(f"  [hymt3 qa] {reason}，回退 Google：{t[:40]}", flush=True)
+                google_todo.append(t)
+                google_idx.append((i, key))
+                continue
+            results[i] = out
+            cache[key] = out
+    else:
+        google_todo, google_idx = todo, todo_idx
+    # Google 分批请求，每批最多 8 条
+    for b in range(0, len(google_todo), 8):
+        chunk = google_todo[b:b + 8]
         params = [("client", "gtx"), ("sl", "en"), ("tl", "zh-CN"), ("dt", "t")]
         qs = urllib.parse.urlencode(params) + "".join("&" + urllib.parse.urlencode({"q": t}) for t in chunk)
         url = "https://translate.googleapis.com/translate_a/single?" + qs
@@ -221,14 +373,14 @@ def translate_batch(texts):
                     trans_list = sents
                 else:
                     raise ValueError("segment mismatch")
-                for (i, key), tr in zip(todo_idx[b:b + 8], trans_list):
+                for (i, key), tr in zip(google_idx[b:b + 8], trans_list):
                     results[i] = tr
                     cache[key] = tr
                 break
             except Exception as e:
                 if attempt == 2:
                     # 回退：逐条请求
-                    for (i, key), t in zip(todo_idx[b:b + 8], chunk):
+                    for (i, key), t in zip(google_idx[b:b + 8], chunk):
                         try:
                             q2 = urllib.parse.urlencode({"q": t})
                             url2 = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=zh-CN&dt=t&{q2}"
@@ -239,13 +391,13 @@ def translate_batch(texts):
                             cache[key] = tr
                             time.sleep(0.4)
                         except Exception:
-                            results[i] = texts[i]
+                            results[i] = clean[i]
                         time.sleep(0.3)
                 else:
                     time.sleep(2)
         time.sleep(1)
     save_cache(cache)
-    return [results.get(i, texts[i]) for i in range(len(texts))]
+    return [results.get(i, clean[i]) for i in range(len(texts))]
 
 
 def main():
